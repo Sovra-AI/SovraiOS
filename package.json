@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "main": "expo-router/entry",
   "dependencies": {
-    "@ubjs/core": "^0.31.0-7",
+    "@ubjs/core": "^0.31.0-8",
     "expo": "~58.0.25",
     "expo-camera": "~58.0.14",
     "expo-clipboard": "~58.0.4",
