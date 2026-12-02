@@ -1,27 +1,29 @@
-<p align="center">
-  <img src="assets/images/sovra-logo.svg" alt="Sovra logo" width="160">
+<div align="center">
+
+<img src="assets/images/sovra-logo.svg" alt="Sovra logo" width="96">
+
+<h1>SovraiOS</h1>
+
+<p><strong>Use Sovra on your computer from your iPhone.</strong><br>Built with Expo and React Native, with a Rust transport shared with Android.</p>
+
+<p>
+  <a href="https://github.com/Sovra-AI/SovraiOS/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Sovra-AI/SovraiOS/actions/workflows/ci.yml/badge.svg"></a>
+  <img alt="iOS" src="https://img.shields.io/badge/iOS-Expo%20%2B%20React%20Native-000000?logo=apple&logoColor=white">
+  <a href="#license"><img alt="License: Sustainable Use (fair-code)" src="https://img.shields.io/badge/license-Sustainable%20Use%20(fair--code)-7c3aed"></a>
 </p>
 
-<h1 align="center">SovraiOS</h1>
-
-<p align="center">
-  Use Sovra on your computer from your iPhone.<br>
-  Built with Expo and React Native, with a Rust transport shared with Android.
-</p>
-
-<p align="center">
-  <a href="#quick-start">Getting started</a>
-  ·
-  <a href="docs/README.md">Documentation</a>
-  ·
-  <a href="https://github.com/Sovra-AI/SovraHarness">SovraHarness</a>
-  ·
-  <a href="https://github.com/Sovra-AI/SovraAndroid">SovraAndroid</a>
-  ·
-  <a href="CONTRIBUTING.md">Contributing</a>
-  ·
+<p>
+  <a href="#quick-start">Getting started</a> ·
+  <a href="docs/README.md">Documentation</a> ·
+  <a href="https://github.com/Sovra-AI/SovraHarness">SovraHarness</a> ·
+  <a href="https://github.com/Sovra-AI/SovraAndroid">SovraAndroid</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a> ·
   <a href="CHANGELOG.md">Changelog</a>
 </p>
+
+<img src="docs/images/pair.png" alt="The app's first screen: Use Sovra from your phone, with three steps and a Scan the code button" width="300">
+
+</div>
 
 Pair once by scanning a code shown by [SovraHarness](https://github.com/Sovra-AI/SovraHarness)
 on your computer. After that, opening the app connects to that computer by itself, on the
@@ -33,32 +35,34 @@ same Wi-Fi or over mobile data, end-to-end encrypted.
 
 ## What you can do
 
-- **Chat:** read the conversation as bubbles with Sovra's formatting, write a message that
-  is typed through Sovra's real chat box, pick `/` skills, and press **Stop**.
-- **Chats:** browse every chat in Sovra's sidebar, search, show older chats, or start a
-  new one.
-- **Skills:** search Sovra's `/` skills; picking one starts a message with it.
-- **Computer:** jump to Sovra's pages, see a live picture of its window or a list of its
-  controls, press keyboard keys, and type into any box there.
+<table>
+  <tr>
+    <td width="25%" valign="top"><b>Chat</b><br>Read the conversation as bubbles with Sovra's formatting, write a message that is typed through Sovra's real chat box, pick <code>/</code> skills, and press <b>Stop</b>.</td>
+    <td width="25%" valign="top"><b>Chats</b><br>Browse every chat in Sovra's sidebar, search, show older chats, or start a new one.</td>
+    <td width="25%" valign="top"><b>Skills</b><br>Search Sovra's <code>/</code> skills; picking one starts a message with it.</td>
+    <td width="25%" valign="top"><b>Computer</b><br>Jump to Sovra's pages, see a live picture of its window or a list of its controls, press keyboard keys, and type into any box there.</td>
+  </tr>
+</table>
 
 The app controls the Sovra window only, not your operating system, files, or shell. The
 native Android app with the same screens is [SovraAndroid](https://github.com/Sovra-AI/SovraAndroid).
 
 ## Quick start
 
-### Use the app
-
 No App Store or TestFlight build is published yet; [build from source](#build-from-source).
 
-1. On your computer, in Sovra: **Skills → Use Sovra from your phone** (or `/remote-control`).
-2. In the app: **Scan the code**, or scan it with the iPhone camera; the `sovra://` link
-   opens the app. The code works once and expires after five minutes.
-3. Next time, just open the app. If it says **Turn on phone control** or **Open Sovra on
-   your computer**, run the skill again: phone access switches off whenever Sovra restarts.
-   Your phone stays paired.
+<table>
+  <tr>
+    <td width="33%" valign="top"><b>1. Show the code</b><br>On your computer, in Sovra: <b>Skills → Use Sovra from your phone</b> (or <code>/remote-control</code>).</td>
+    <td width="33%" valign="top"><b>2. Scan it</b><br>In the app, press <b>Scan the code</b>, or scan it with the iPhone camera; the <code>sovra://</code> link opens the app. The code works once and expires after five minutes.</td>
+    <td width="33%" valign="top"><b>3. Just open the app</b><br>Next time it connects by itself. Your phone stays paired.</td>
+  </tr>
+</table>
 
-To revoke a phone, choose **Forget** for it in Sovra on your computer. **Settings → Forget
-this computer** on the phone only removes the computer from the phone.
+If the app says **Turn on phone control** or **Open Sovra on your computer**, run the skill
+again: phone access switches off whenever Sovra restarts. To revoke a phone, choose
+**Forget** for it in Sovra on your computer. **Settings → Forget this computer** on the
+phone only removes the computer from the phone.
 
 ### Build from source
 
@@ -84,6 +88,9 @@ Android SDK, NDK 27 and `cargo-ndk`); see [Development](docs/development.md).
 The app is under active development. Read the [changelog](CHANGELOG.md) for changes and
 the [documentation](docs/README.md) for current behavior.
 
+<details>
+<summary><b>What the app can reach, and what it keeps</b></summary>
+
 - The phone talks only to the computer it paired with. It uses Iroh QUIC with that
   computer's key pinned, directly or through Iroh's encrypted relays, so relays and address
   lookup see connection metadata but not content.
@@ -99,6 +106,8 @@ the [documentation](docs/README.md) for current behavior.
 See [Security](SECURITY.md) for reporting and the
 [desktop phone-control contract](https://github.com/Sovra-AI/SovraHarness/blob/main/docs/remote-control.md)
 for the protocol.
+
+</details>
 
 ## Development
 
