@@ -555,8 +555,9 @@ impl PhoneEndpoint {
     }
 }
 
-/// One authenticated connection to the desktop. The desktop closes it after five
-/// idle seconds; reconnect and send Hello again.
+/// One authenticated connection to the desktop. The desktop closes it after 90 seconds
+/// without a request (5 s on older desktops); both ends ping every 10 s meanwhile, so a
+/// short pause keeps the session. After that, reconnect and send Hello again.
 #[derive(Debug, uniffi::Object)]
 pub struct DesktopConnection {
     connection: endpoint::Connection,
