@@ -29,9 +29,18 @@ uniffi::setup_scaffolding!();
 pub const REMOTE_ALPN: &[u8] = b"sovra/remote-control/1";
 pub const MAX_REQUEST_BYTES: usize = 32 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-/// The desktop's own transport deadline is 5 s; the phone waits slightly longer so
-/// the desktop's typed timeout reply wins when both fire.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long a request may go with nothing arriving: opening the stream, sending, and each
+/// wait for more of the reply. The desktop answers small requests within its own 5 s
+/// deadline; the phone waits slightly longer so the desktop's typed timeout reply wins
+/// when both fire. A dead link therefore still fails in 8 s.
+const STALL_TIMEOUT: Duration = Duration::from_secs(8);
+/// The longest one request may take while its reply keeps arriving. A screen snapshot is
+/// 40 KB to over 1 MB, and the desktop gives a reply 5 s plus 20 s per MiB to be delivered
+/// (165 s for the largest, 8 MiB); a slow relay delivering steadily must not be cut off
+/// before that.
+const REQUEST_LIMIT: Duration = Duration::from_secs(180);
+/// Most of a reply read at once; progress is counted per piece.
+const REPLY_PIECE_BYTES: usize = 64 * 1024;
 /// Relay fallback and hole punching can take a few seconds on cellular networks.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// QUIC keep-alive. Carrier NATs drop idle UDP mappings in tens of seconds; a ping well
@@ -598,22 +607,22 @@ impl DesktopConnection {
         if request_json.len() > MAX_REQUEST_BYTES {
             return Err(protocol("Remote message exceeds its size limit."));
         }
-        tokio::time::timeout(REQUEST_TIMEOUT, async {
-            let (mut send, mut recv) = self.connection.open_bi().await.map_err(|error| {
-                if self.connection.close_reason().is_some() {
-                    TransportError::Closed
-                } else {
-                    unreachable(error)
-                }
-            })?;
-            send.write_all(request_json.as_bytes())
-                .await
+        tokio::time::timeout(REQUEST_LIMIT, async {
+            let (mut send, mut recv) =
+                unstalled(self.connection.open_bi())
+                    .await?
+                    .map_err(|error| {
+                        if self.connection.close_reason().is_some() {
+                            TransportError::Closed
+                        } else {
+                            unreachable(error)
+                        }
+                    })?;
+            unstalled(send.write_all(request_json.as_bytes()))
+                .await?
                 .map_err(unreachable)?;
             send.finish().map_err(unreachable)?;
-            let bytes = recv
-                .read_to_end(MAX_RESPONSE_BYTES)
-                .await
-                .map_err(|_| protocol("Remote reply is incomplete or too large."))?;
+            let bytes = read_reply(&mut recv, STALL_TIMEOUT, MAX_RESPONSE_BYTES).await?;
             String::from_utf8(bytes).map_err(|_| protocol("Remote reply is not UTF-8."))
         })
         .await
@@ -625,9 +634,147 @@ impl DesktopConnection {
     }
 }
 
+/// One step of a request that must make progress within [`STALL_TIMEOUT`].
+async fn unstalled<T>(step: impl Future<Output = T>) -> Result<T, TransportError> {
+    tokio::time::timeout(STALL_TIMEOUT, step)
+        .await
+        .map_err(|_| TransportError::Timeout)
+}
+
+/// Where a reply's bytes come from; the QUIC stream, or a script in tests.
+trait ReplyPieces {
+    /// The next piece, `None` once the reply is complete, or an error if it cannot be.
+    async fn next_piece(&mut self) -> Result<Option<Vec<u8>>, ()>;
+}
+
+impl ReplyPieces for endpoint::RecvStream {
+    async fn next_piece(&mut self) -> Result<Option<Vec<u8>>, ()> {
+        match self.read_chunk(REPLY_PIECE_BYTES).await {
+            Ok(piece) => Ok(piece.map(|bytes| bytes.to_vec())),
+            Err(_) => Err(()),
+        }
+    }
+}
+
+/// Reads a whole reply. It times out only when nothing arrives for `stall`, so a large
+/// reply over a slow link succeeds as long as it keeps coming; a flat limit on the whole
+/// reply left the phone connected but empty on mobile data.
+async fn read_reply(
+    pieces: &mut impl ReplyPieces,
+    stall: Duration,
+    limit: usize,
+) -> Result<Vec<u8>, TransportError> {
+    let mut reply = Vec::new();
+    loop {
+        let piece = tokio::time::timeout(stall, pieces.next_piece())
+            .await
+            .map_err(|_| TransportError::Timeout)?
+            .map_err(|()| protocol("Remote reply is incomplete or too large."))?;
+        let Some(piece) = piece else { return Ok(reply) };
+        if reply.len() + piece.len() > limit {
+            return Err(protocol("Remote reply is incomplete or too large."));
+        }
+        reply.extend_from_slice(&piece);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reply arriving in pieces, each after a wait; then it ends, breaks, or never ends.
+    struct Scripted {
+        pieces: std::collections::VecDeque<(Duration, Vec<u8>)>,
+        end: End,
+    }
+
+    enum End {
+        Finished,
+        Broken,
+        Silent,
+    }
+
+    impl ReplyPieces for Scripted {
+        async fn next_piece(&mut self) -> Result<Option<Vec<u8>>, ()> {
+            match self.pieces.pop_front() {
+                Some((wait, piece)) => {
+                    tokio::time::sleep(wait).await;
+                    Ok(Some(piece))
+                }
+                None => match self.end {
+                    End::Finished => Ok(None),
+                    End::Broken => Err(()),
+                    End::Silent => std::future::pending().await,
+                },
+            }
+        }
+    }
+
+    fn scripted(pieces: &[(u64, &str)], end: End) -> Scripted {
+        Scripted {
+            pieces: pieces
+                .iter()
+                .map(|(seconds, text)| (Duration::from_secs(*seconds), text.as_bytes().to_vec()))
+                .collect(),
+            end,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_reply_that_keeps_arriving_is_read_to_the_end() {
+        // 28 s in all, far past the old flat 8 s, but never 8 s without progress.
+        let mut slow = scripted(
+            &[(7, "{\"a\":"), (7, "[1,"), (7, "2]"), (7, "}")],
+            End::Finished,
+        );
+        let started = tokio::time::Instant::now();
+        let reply = read_reply(&mut slow, STALL_TIMEOUT, MAX_RESPONSE_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(reply, b"{\"a\":[1,2]}");
+        assert_eq!(started.elapsed(), Duration::from_secs(28));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_that_stops_arriving_times_out_after_the_stall_limit() {
+        let mut stalled = scripted(&[(1, "{")], End::Silent);
+        let started = tokio::time::Instant::now();
+        let failed = read_reply(&mut stalled, STALL_TIMEOUT, MAX_RESPONSE_BYTES).await;
+        assert!(matches!(failed, Err(TransportError::Timeout)), "{failed:?}");
+        assert_eq!(started.elapsed(), Duration::from_secs(9));
+
+        // Nothing at all: the same 8 s as before, so a dead link is noticed as quickly.
+        let mut dead = scripted(&[], End::Silent);
+        let started = tokio::time::Instant::now();
+        let failed = read_reply(&mut dead, STALL_TIMEOUT, MAX_RESPONSE_BYTES).await;
+        assert!(matches!(failed, Err(TransportError::Timeout)), "{failed:?}");
+        assert_eq!(started.elapsed(), STALL_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_broken_or_oversized_reply_is_a_protocol_error_not_a_timeout() {
+        let mut broken = scripted(&[(0, "{")], End::Broken);
+        let failed = read_reply(&mut broken, STALL_TIMEOUT, MAX_RESPONSE_BYTES).await;
+        assert!(
+            matches!(failed, Err(TransportError::Protocol { .. })),
+            "{failed:?}"
+        );
+
+        let mut large = scripted(&[(0, "12345"), (0, "67890"), (0, "1")], End::Finished);
+        let failed = read_reply(&mut large, STALL_TIMEOUT, 10).await;
+        assert!(
+            matches!(failed, Err(TransportError::Protocol { .. })),
+            "{failed:?}"
+        );
+        let mut exact = scripted(&[(0, "12345"), (0, "67890")], End::Finished);
+        assert_eq!(
+            read_reply(&mut exact, STALL_TIMEOUT, 10)
+                .await
+                .unwrap()
+                .len(),
+            10
+        );
+    }
 
     #[test]
     fn hex_roundtrip_and_identity() {
