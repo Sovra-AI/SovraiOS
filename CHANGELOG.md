@@ -75,6 +75,12 @@ Add entries under **Unreleased** as part of the change that introduces them.
 
 ### Fixed
 
+- **A slow connection no longer leaves the phone connected but empty.** The transport gave
+  every request 8 seconds in all, so a large reply (the screen snapshot is tens to hundreds
+  of kilobytes) was cut off on mobile data or a slow relay and the app showed no chats or
+  pages. A request now fails only when nothing arrives for 8 seconds, up to 3 minutes in
+  all, matching the time the desktop allows a large reply. An unreachable computer is still
+  noticed in 8 seconds.
 - **Switching networks recovers.** After a failed try the phone binds a fresh endpoint, so
   moving from Wi-Fi to mobile data no longer leaves it retrying on the old network's sockets.
   A failure now says which half failed: this network reaching the encrypted relay, or the
