@@ -8,6 +8,11 @@ Add entries under **Unreleased** as part of the change that introduces them.
 
 ## [Unreleased]
 
+- The shared native transport accepts bounded workspace envelopes up to 256 KiB.
+  Native iOS and Android callers can explicitly wait up to 70 seconds for an approved
+  workspace tool, while ordinary requests retain the existing 8-second stall policy.
+  The transport still moves opaque bytes and never replays a request.
+
 ### Added
 
 - **Developer mode (Advanced settings).** Shows each connection try, the relay this phone uses

@@ -158,3 +158,11 @@ licensor. This is a fair-code license with use and distribution restrictions, no
 open-source license. It applies to source on `main`; the license excludes other branches.
 Files with `.ee.` in their name or `.ee` in their directory name are covered separately by
 [LICENSE_EE.md](LICENSE_EE.md). Third-party components retain their own licenses.
+
+### Native plugin workspace transport
+
+The native iOS and Android apps share `modules/sovra-remote/rust`. Regenerate their
+UniFFI bindings after upgrading it. Ordinary requests use `request`; approved
+workspace operations use `request_with_wait` with a bounded 70-second reply wait.
+Frames remain limited to 256 KiB requests and 8 MiB replies, with a 180-second total
+delivery limit. The transport never interprets workspace actions or retries writes.
