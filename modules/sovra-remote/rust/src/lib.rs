@@ -27,7 +27,7 @@ uniffi::setup_scaffolding!();
 
 /// ALPN of the desktop's dedicated phone endpoint (`sovra_core::remote_control::REMOTE_ALPN`).
 pub const REMOTE_ALPN: &[u8] = b"sovra/remote-control/1";
-pub const MAX_REQUEST_BYTES: usize = 32 * 1024;
+pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// How long a request may go with nothing arriving: opening the stream, sending, and each
 /// wait for more of the reply. The desktop answers small requests within its own 5 s
@@ -604,6 +604,17 @@ impl DesktopConnection {
 
     /// Send one JSON `RemoteRequest`, return the JSON `RemoteResponse`.
     pub async fn request(&self, request_json: String) -> Result<String, TransportError> {
+        self.request_with_wait(request_json, 8).await
+    }
+
+    /// Callers can allow an approved long-running action time to answer. The
+    /// transport still treats its contents as opaque bytes and never replays it.
+    pub async fn request_with_wait(
+        &self,
+        request_json: String,
+        reply_wait_seconds: u32,
+    ) -> Result<String, TransportError> {
+        let reply_wait = bounded_reply_wait(reply_wait_seconds)?;
         if request_json.len() > MAX_REQUEST_BYTES {
             return Err(protocol("Remote message exceeds its size limit."));
         }
@@ -622,7 +633,7 @@ impl DesktopConnection {
                 .await?
                 .map_err(unreachable)?;
             send.finish().map_err(unreachable)?;
-            let bytes = read_reply(&mut recv, STALL_TIMEOUT, MAX_RESPONSE_BYTES).await?;
+            let bytes = read_reply(&mut recv, reply_wait, MAX_RESPONSE_BYTES).await?;
             String::from_utf8(bytes).map_err(|_| protocol("Remote reply is not UTF-8."))
         })
         .await
@@ -632,6 +643,13 @@ impl DesktopConnection {
     pub fn close(&self) {
         self.connection.close(0u32.into(), b"remote control ended");
     }
+}
+
+fn bounded_reply_wait(seconds: u32) -> Result<Duration, TransportError> {
+    if !(8..=70).contains(&seconds) {
+        return Err(protocol("Reply wait must be between 8 and 70 seconds."));
+    }
+    Ok(Duration::from_secs(u64::from(seconds)))
 }
 
 /// One step of a request that must make progress within [`STALL_TIMEOUT`].
@@ -681,6 +699,16 @@ async fn read_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_reply_wait_is_explicit_and_bounded() {
+        assert_eq!(bounded_reply_wait(8).unwrap(), STALL_TIMEOUT);
+        assert_eq!(bounded_reply_wait(70).unwrap(), Duration::from_secs(70));
+        assert!(bounded_reply_wait(7).is_err());
+        assert!(bounded_reply_wait(71).is_err());
+        assert!(bounded_reply_wait(u32::MAX).is_err());
+        assert_eq!(MAX_REQUEST_BYTES, 256 * 1024);
+    }
 
     /// A reply arriving in pieces, each after a wait; then it ends, breaks, or never ends.
     struct Scripted {
