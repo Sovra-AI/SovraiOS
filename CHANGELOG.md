@@ -8,6 +8,8 @@ Add entries under **Unreleased** as part of the change that introduces them.
 
 ## [Unreleased]
 
+- Phones can distinguish a computer disconnecting them from a network interruption.
+
 - The shared native transport accepts bounded workspace envelopes up to 256 KiB.
   Native iOS and Android callers can explicitly wait up to 70 seconds for an approved
   workspace tool, while ordinary requests retain the existing 8-second stall policy.

@@ -602,6 +602,15 @@ impl DesktopConnection {
         self.connection.close_reason().is_some()
     }
 
+    /// Only the paired desktop's explicit application close signals revocation.
+    pub fn was_revoked(&self) -> bool {
+        matches!(
+            self.connection.close_reason(),
+            Some(endpoint::ConnectionError::ApplicationClosed(close))
+                if close.error_code == 0x5356u32.into()
+        )
+    }
+
     /// Send one JSON `RemoteRequest`, return the JSON `RemoteResponse`.
     pub async fn request(&self, request_json: String) -> Result<String, TransportError> {
         self.request_with_wait(request_json, 8).await
@@ -857,6 +866,37 @@ mod tests {
             .unwrap()
             .collect();
         assert!(dotted.contains(&Ipv4Addr::LOCALHOST), "{dotted:?}");
+    }
+
+    #[tokio::test]
+    async fn only_explicit_revocation_marks_the_connection_unpaired() {
+        let desktop = Endpoint::builder(presets::N0)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .alpns(vec![REMOTE_ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let phone = Endpoint::builder(presets::N0)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        for code in [0u32, 0x5356] {
+            let (local, remote) = tokio::join!(phone.connect(desktop.addr(), REMOTE_ALPN), async {
+                desktop.accept().await.unwrap().await.unwrap()
+            });
+            let connection = DesktopConnection {
+                connection: local.unwrap(),
+            };
+            assert!(!connection.was_revoked());
+            remote.close(code.into(), b"closed");
+            tokio::time::timeout(Duration::from_secs(5), connection.connection.closed())
+                .await
+                .unwrap();
+            assert_eq!(connection.was_revoked(), code != 0);
+        }
+        phone.close().await;
+        desktop.close().await;
     }
 
     /// The mobile-data case: no LAN path, only the desktop's key from the pairing code.
