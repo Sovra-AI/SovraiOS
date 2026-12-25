@@ -46,6 +46,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// QUIC keep-alive. Carrier NATs drop idle UDP mappings in tens of seconds; a ping well
 /// inside that keeps a direct path open when a slow refresh (a large screenshot) leaves a gap.
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
+/// QUIC idle timeout, matching the desktop's remote-control endpoint (60 s).
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Brief wait for a home relay before starting the dial timeout when no relay is connected yet.
+const ONLINE_HEAD_START: Duration = Duration::from_millis(1500);
+/// Upper bound on waiting for QUIC close acknowledgements when closing the endpoint.
+const CLOSE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// After a failed try, how long to wait for a home relay before saying the network blocks it.
 const RELAY_CHECK: Duration = Duration::from_secs(3);
 
@@ -381,6 +387,9 @@ async fn bind_endpoint(
         .transport_config(
             endpoint::QuicTransportConfig::builder()
                 .keep_alive_interval(KEEP_ALIVE)
+                .max_idle_timeout(Some(
+                    iroh::endpoint::IdleTimeout::try_from(IDLE_TIMEOUT).map_err(unreachable)?,
+                ))
                 .build(),
         )
         .bind()
@@ -421,6 +430,24 @@ impl PhoneEndpoint {
         to_hex(self.endpoint.id().as_bytes())
     }
 
+    /// Notify the endpoint that the phone's network changed (e.g. Wi-Fi to cellular or resume).
+    pub async fn network_changed(&self) {
+        tracing::info!("network changed; refreshing endpoint");
+        self.endpoint.network_change().await;
+    }
+
+    /// True when a home relay is connected, or when relays are disabled (`local_only`).
+    pub fn relay_connected(&self) -> bool {
+        if !self.relays {
+            return true;
+        }
+        self.endpoint
+            .home_relay_status()
+            .get()
+            .into_iter()
+            .any(|status| status.is_connected())
+    }
+
     /// Dial the desktop, pinning its public key from the pairing ticket. The TLS
     /// handshake authenticates both keys before any request is sent.
     pub async fn connect(
@@ -430,6 +457,13 @@ impl PhoneEndpoint {
         let mut target = target(&address_json)?;
         if self.relays {
             target = with_every_default_relay(target);
+            if !self.relay_connected() {
+                tracing::info!(
+                    ms = ONLINE_HEAD_START.as_millis() as u64,
+                    "waiting briefly for a home relay before dialling"
+                );
+                let _ = tokio::time::timeout(ONLINE_HEAD_START, self.endpoint.online()).await;
+            }
         }
         let expected = target.id;
         let started = std::time::Instant::now();
@@ -474,7 +508,15 @@ impl PhoneEndpoint {
     }
 
     pub async fn close(&self) {
-        self.endpoint.close().await;
+        if tokio::time::timeout(CLOSE_TIMEOUT, self.endpoint.close())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                ms = CLOSE_TIMEOUT.as_millis() as u64,
+                "endpoint close timed out"
+            );
+        }
     }
 
     /// What this endpoint knows about the network, as JSON, for Developer mode: home relay
@@ -597,6 +639,13 @@ impl DesktopConnection {
         }
     }
 
+    /// Round-trip time estimate in milliseconds for the currently selected path, if known.
+    pub fn rtt_ms(&self) -> Option<u32> {
+        let paths = self.connection.paths();
+        let selected = paths.iter().find(|path| path.is_selected())?;
+        Some(u32::try_from(selected.rtt().as_millis()).unwrap_or(u32::MAX))
+    }
+
     /// True once the connection has closed for any reason (idle timeout, stop, revoke).
     pub fn is_closed(&self) -> bool {
         self.connection.close_reason().is_some()
@@ -628,21 +677,28 @@ impl DesktopConnection {
             return Err(protocol("Remote message exceeds its size limit."));
         }
         tokio::time::timeout(REQUEST_LIMIT, async {
-            let (mut send, mut recv) =
-                unstalled(self.connection.open_bi())
+            let step = async {
+                let (mut send, mut recv) = unstalled(self.connection.open_bi())
                     .await?
-                    .map_err(|error| {
-                        if self.connection.close_reason().is_some() {
-                            TransportError::Closed
-                        } else {
-                            unreachable(error)
-                        }
-                    })?;
-            unstalled(send.write_all(request_json.as_bytes()))
-                .await?
-                .map_err(unreachable)?;
-            send.finish().map_err(unreachable)?;
-            let bytes = read_reply(&mut recv, reply_wait, MAX_RESPONSE_BYTES).await?;
+                    .map_err(unreachable)?;
+                unstalled(send.write_all(request_json.as_bytes()))
+                    .await?
+                    .map_err(unreachable)?;
+                send.finish().map_err(unreachable)?;
+                read_reply(&mut recv, reply_wait, STALL_TIMEOUT, MAX_RESPONSE_BYTES).await
+            };
+            let bytes = tokio::select! {
+                biased;
+                result = step => result,
+                _ = self.connection.closed() => return Err(TransportError::Closed),
+            }
+            .map_err(|error| {
+                if self.connection.close_reason().is_some() {
+                    TransportError::Closed
+                } else {
+                    error
+                }
+            })?;
             String::from_utf8(bytes).map_err(|_| protocol("Remote reply is not UTF-8."))
         })
         .await
@@ -683,21 +739,26 @@ impl ReplyPieces for endpoint::RecvStream {
     }
 }
 
-/// Reads a whole reply. It times out only when nothing arrives for `stall`, so a large
-/// reply over a slow link succeeds as long as it keeps coming; a flat limit on the whole
-/// reply left the phone connected but empty on mobile data.
+/// Reads a whole reply. It waits up to `first_byte_wait` for the first chunk, then times
+/// out only when nothing arrives for `chunk_stall` between subsequent chunks, so a large
+/// reply over a slow link succeeds as long as it keeps coming while a stalled stream still
+/// fails promptly.
 async fn read_reply(
     pieces: &mut impl ReplyPieces,
-    stall: Duration,
+    first_byte_wait: Duration,
+    chunk_stall: Duration,
     limit: usize,
 ) -> Result<Vec<u8>, TransportError> {
     let mut reply = Vec::new();
+    let mut first = true;
     loop {
-        let piece = tokio::time::timeout(stall, pieces.next_piece())
+        let wait = if first { first_byte_wait } else { chunk_stall };
+        let piece = tokio::time::timeout(wait, pieces.next_piece())
             .await
             .map_err(|_| TransportError::Timeout)?
             .map_err(|()| protocol("Remote reply is incomplete or too large."))?;
         let Some(piece) = piece else { return Ok(reply) };
+        first = false;
         if reply.len() + piece.len() > limit {
             return Err(protocol("Remote reply is incomplete or too large."));
         }
@@ -765,7 +826,7 @@ mod tests {
             End::Finished,
         );
         let started = tokio::time::Instant::now();
-        let reply = read_reply(&mut slow, STALL_TIMEOUT, MAX_RESPONSE_BYTES)
+        let reply = read_reply(&mut slow, STALL_TIMEOUT, STALL_TIMEOUT, MAX_RESPONSE_BYTES)
             .await
             .unwrap();
         assert_eq!(reply, b"{\"a\":[1,2]}");
@@ -773,17 +834,57 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn first_byte_wait_applies_only_before_the_first_chunk() {
+        let first_wait = Duration::from_secs(30);
+        // First chunk takes 20 s (> STALL_TIMEOUT, < first_wait); next takes 5 s (< STALL_TIMEOUT).
+        let mut slow_start = scripted(&[(20, "{\"ok\":"), (5, "true}")], End::Finished);
+        let started = tokio::time::Instant::now();
+        let reply = read_reply(&mut slow_start, first_wait, STALL_TIMEOUT, MAX_RESPONSE_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(reply, b"{\"ok\":true}");
+        assert_eq!(started.elapsed(), Duration::from_secs(25));
+
+        // After the first chunk arrives at 20 s, silence times out after chunk_stall (8 s),
+        // not first_byte_wait (30 s).
+        let mut stalled_after_first = scripted(&[(20, "{")], End::Silent);
+        let started = tokio::time::Instant::now();
+        let failed = read_reply(
+            &mut stalled_after_first,
+            first_wait,
+            STALL_TIMEOUT,
+            MAX_RESPONSE_BYTES,
+        )
+        .await;
+        assert!(matches!(failed, Err(TransportError::Timeout)), "{failed:?}");
+        assert_eq!(started.elapsed(), Duration::from_secs(28));
+
+        // When nothing arrives at all, the full first_byte_wait applies.
+        let mut silent = scripted(&[], End::Silent);
+        let started = tokio::time::Instant::now();
+        let failed = read_reply(&mut silent, first_wait, STALL_TIMEOUT, MAX_RESPONSE_BYTES).await;
+        assert!(matches!(failed, Err(TransportError::Timeout)), "{failed:?}");
+        assert_eq!(started.elapsed(), first_wait);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_reply_that_stops_arriving_times_out_after_the_stall_limit() {
         let mut stalled = scripted(&[(1, "{")], End::Silent);
         let started = tokio::time::Instant::now();
-        let failed = read_reply(&mut stalled, STALL_TIMEOUT, MAX_RESPONSE_BYTES).await;
+        let failed = read_reply(
+            &mut stalled,
+            STALL_TIMEOUT,
+            STALL_TIMEOUT,
+            MAX_RESPONSE_BYTES,
+        )
+        .await;
         assert!(matches!(failed, Err(TransportError::Timeout)), "{failed:?}");
         assert_eq!(started.elapsed(), Duration::from_secs(9));
 
         // Nothing at all: the same 8 s as before, so a dead link is noticed as quickly.
         let mut dead = scripted(&[], End::Silent);
         let started = tokio::time::Instant::now();
-        let failed = read_reply(&mut dead, STALL_TIMEOUT, MAX_RESPONSE_BYTES).await;
+        let failed = read_reply(&mut dead, STALL_TIMEOUT, STALL_TIMEOUT, MAX_RESPONSE_BYTES).await;
         assert!(matches!(failed, Err(TransportError::Timeout)), "{failed:?}");
         assert_eq!(started.elapsed(), STALL_TIMEOUT);
     }
@@ -791,21 +892,21 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_broken_or_oversized_reply_is_a_protocol_error_not_a_timeout() {
         let mut broken = scripted(&[(0, "{")], End::Broken);
-        let failed = read_reply(&mut broken, STALL_TIMEOUT, MAX_RESPONSE_BYTES).await;
+        let failed = read_reply(&mut broken, STALL_TIMEOUT, STALL_TIMEOUT, MAX_RESPONSE_BYTES).await;
         assert!(
             matches!(failed, Err(TransportError::Protocol { .. })),
             "{failed:?}"
         );
 
         let mut large = scripted(&[(0, "12345"), (0, "67890"), (0, "1")], End::Finished);
-        let failed = read_reply(&mut large, STALL_TIMEOUT, 10).await;
+        let failed = read_reply(&mut large, STALL_TIMEOUT, STALL_TIMEOUT, 10).await;
         assert!(
             matches!(failed, Err(TransportError::Protocol { .. })),
             "{failed:?}"
         );
         let mut exact = scripted(&[(0, "12345"), (0, "67890")], End::Finished);
         assert_eq!(
-            read_reply(&mut exact, STALL_TIMEOUT, 10)
+            read_reply(&mut exact, STALL_TIMEOUT, STALL_TIMEOUT, 10)
                 .await
                 .unwrap()
                 .len(),
@@ -896,6 +997,104 @@ mod tests {
             assert_eq!(connection.was_revoked(), code != 0);
         }
         phone.close().await;
+        desktop.close().await;
+    }
+
+    #[tokio::test]
+    async fn request_fails_immediately_with_closed_when_peer_drops() {
+        let desktop = Endpoint::builder(presets::N0)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .alpns(vec![REMOTE_ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let phone = Endpoint::builder(presets::N0)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        for code in [0u32, 0x5356] {
+            let (local, remote) = tokio::join!(phone.connect(desktop.addr(), REMOTE_ALPN), async {
+                desktop.accept().await.unwrap().await.unwrap()
+            });
+            let connection = DesktopConnection {
+                connection: local.unwrap(),
+            };
+            let peer_task = tokio::spawn(async move {
+                let (_send, mut recv) = remote.accept_bi().await.unwrap();
+                let _ = recv.read_to_end(MAX_REQUEST_BYTES).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                remote.close(code.into(), b"peer dropped");
+            });
+            let started = std::time::Instant::now();
+            let failed = connection.request_with_wait("{}".into(), 30).await;
+            assert!(matches!(failed, Err(TransportError::Closed)), "{failed:?}");
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "expected fast close, waited {:?}",
+                started.elapsed()
+            );
+            assert_eq!(connection.was_revoked(), code != 0);
+            peer_task.await.unwrap();
+
+            // Subsequent calls on an already-closed connection also return Closed immediately.
+            let already_closed = connection.request_with_wait("{}".into(), 8).await;
+            assert!(
+                matches!(already_closed, Err(TransportError::Closed)),
+                "{already_closed:?}"
+            );
+        }
+        phone.close().await;
+        desktop.close().await;
+    }
+
+    #[tokio::test]
+    async fn relay_connected_network_changed_and_rtt_ms_work_locally() {
+        let local_phone = PhoneEndpoint::bind(generate_phone_secret(), true)
+            .await
+            .unwrap();
+        assert!(local_phone.relay_connected());
+        local_phone.network_changed().await;
+
+        let no_relay_configured = bind_endpoint(
+            generate_phone_secret(),
+            Endpoint::builder(presets::Minimal),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(!no_relay_configured.relay_connected());
+        no_relay_configured.network_changed().await;
+        no_relay_configured.close().await;
+
+        let desktop = Endpoint::builder(presets::Minimal)
+            .alpns(vec![REMOTE_ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let desktop_task = {
+            let desktop = desktop.clone();
+            tokio::spawn(async move {
+                let connection = desktop.accept().await.unwrap().await.unwrap();
+                let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+                let request = recv.read_to_end(MAX_REQUEST_BYTES).await.unwrap();
+                send.write_all(&request).await.unwrap();
+                send.finish().unwrap();
+                connection.closed().await;
+            })
+        };
+        let connection = DesktopConnection {
+            connection: local_phone
+                .endpoint
+                .connect(desktop.addr(), REMOTE_ALPN)
+                .await
+                .unwrap(),
+        };
+        assert_eq!(connection.request("{}".into()).await.unwrap(), "{}");
+        assert!(connection.rtt_ms().is_some(), "expected selected path RTT");
+        connection.close();
+        desktop_task.await.unwrap();
+        local_phone.close().await;
         desktop.close().await;
     }
 

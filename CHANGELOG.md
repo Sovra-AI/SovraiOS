@@ -8,6 +8,8 @@ Add entries under **Unreleased** as part of the change that introduces them.
 
 ## [Unreleased]
 
+- Match desktop's 60-second QUIC idle timeout, fail in-flight requests immediately when a connection closes or is revoked, split first-byte wait from 8-second inter-chunk stalls, bound endpoint close and initial online head-start to 1.5 seconds, and expose `network_changed`, `relay_connected`, and `rtt_ms` to native iOS and Android apps.
+
 - Phones can distinguish a computer disconnecting them from a network interruption.
 
 - The shared native transport accepts bounded workspace envelopes up to 256 KiB.
